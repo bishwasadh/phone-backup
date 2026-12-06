@@ -17,7 +17,7 @@ are kept **out of this public repo** in `LOCAL_SETUP.md` inside the install fold
 (git-ignored). Ask the owner for it, or read it if you have access to that folder.
 
 Typical setup: Windows 11, Python 3.12 on PATH, ADB on PATH (from scrcpy), one OnePlus phone,
-an external NTFS drive found by its label, program installed in `Documents\PhoneBackup`
+an external NTFS drive found by its label, program installed in `Documents\My Programs\Phone Backup`
 (a plain copy of this repo, not a git clone), started at login via
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PhoneBackup` → `pythonw phone_backup.py --no-window`.
 
