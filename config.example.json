@@ -1,0 +1,23 @@
+{
+  "drive_label": "EAGET",
+  "backup_folder": "Phone Backups",
+  "dest_override": "",
+  "adb_path": "adb",
+  "phones": {},
+  "sort_by_date": false,
+  "wireless": true,
+  "wireless_port": 5555,
+  "poll_seconds": 5,
+  "rescan_minutes": 10,
+  "exclude_paths": [
+    "Android/data",
+    "Android/obb"
+  ],
+  "exclude_names": [
+    ".thumbnails",
+    ".trashed-*",
+    ".pending-*",
+    ".Trash",
+    ".cache"
+  ]
+}

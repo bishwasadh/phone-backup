@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone Backup</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #16181d; --muted: #6b7180; --line: #e4e6eb;
+    --accent: #2563eb; --accent-soft: #e8efff; --ok: #16a34a; --ok-soft: #e7f6ec;
+    --warn: #d97706; --warn-soft: #fdf3e3; --bad: #dc2626; --bad-soft: #fdeaea;
+    --track: #eceef2; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --card: #171a21; --text: #e8eaef; --muted: #8b92a3; --line: #262a34;
+      --accent: #5b8cff; --accent-soft: #1b2540; --ok: #34d17a; --ok-soft: #13291d;
+      --warn: #f0a646; --warn-soft: #2e2313; --bad: #f26565; --bad-soft: #321819; --track: #232733;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 20px 24px 40px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; flex-wrap: wrap; }
+  .logo { width: 38px; height: 38px; border-radius: 10px; background: var(--accent);
+          display: grid; place-items: center; color: #fff; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 99px;
+          font-size: 12.5px; font-weight: 600; background: var(--track); color: var(--muted); }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.busy { background: var(--accent-soft); color: var(--accent); }
+  .pill.busy .dot { animation: pulse 1.2s infinite; }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  @keyframes pulse { 50% { opacity: .3; } }
+  button { font: inherit; font-weight: 600; font-size: 13px; border: 1px solid var(--line);
+           background: var(--card); color: var(--text); padding: 7px 13px; border-radius: 8px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { color: var(--bad); }
+  button.small { padding: 4px 9px; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+             margin: 0 0 14px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+  .card h2 .r { margin-left: auto; text-transform: none; letter-spacing: 0; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+  .bar { height: 10px; border-radius: 99px; background: var(--track); overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 99px;
+             transition: width .6s ease; }
+  .bar.thin { height: 6px; }
+  .kv { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 16px; }
+  .kv div { background: var(--bg); border-radius: 10px; padding: 10px 12px; }
+  .kv b { display: block; font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .kv span { font-size: 12px; color: var(--muted); }
+  .now-file { display: flex; justify-content: space-between; gap: 12px; margin: 14px 0 6px; font-size: 13px; }
+  .now-file .n { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .idle { text-align: center; padding: 26px 10px; color: var(--muted); }
+  .idle .big { font-size: 16px; color: var(--text); font-weight: 600; margin-bottom: 4px; }
+  .phone { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .phone + .phone { margin-top: 12px; }
+  .phone-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .phone-top .name { font-size: 16px; font-weight: 650; }
+  .phone-top .model { color: var(--muted); font-size: 12.5px; }
+  .phone-meta { color: var(--muted); font-size: 12.5px; margin: 6px 0 12px; }
+  .cats { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+  .cat { background: var(--bg); border-radius: 10px; padding: 9px 11px; cursor: pointer; border: 1px solid transparent; }
+  .cat:hover { border-color: var(--line); }
+  .cat .t { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .cat .t i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .cat b { font-size: 15px; font-variant-numeric: tabular-nums; }
+  .cat small { color: var(--muted); font-size: 11.5px; margin-left: 4px; }
+  .actions { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .new-phone { background: var(--warn-soft); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+               display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .new-phone b { color: var(--warn); }
+  input[type=text], input[type=number], textarea {
+    font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 10px; width: 100%; }
+  textarea { font-family: var(--mono); font-size: 12px; resize: vertical; min-height: 64px; }
+  input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .list { max-height: 330px; overflow: auto; margin: 0 -6px; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 7px 6px; border-radius: 8px; font-size: 13px; }
+  .row:hover { background: var(--bg); }
+  .row .ic { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; font-size: 11px;
+             font-weight: 700; color: #fff; flex: none; }
+  .row .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .mt { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 6px; }
+  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
+  .form label { font-size: 12px; color: var(--muted); font-weight: 600; display: block; margin-bottom: 4px; }
+  .form .full { grid-column: 1 / -1; }
+  .toggle { display: flex; align-items: center; gap: 10px; font-size: 13px; cursor: pointer; }
+  .toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .log { font-family: var(--mono); font-size: 11.5px; line-height: 1.55; background: var(--bg); border-radius: 10px;
+         padding: 10px 12px; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log .w { color: var(--warn); } .log .e { color: var(--bad); }
+  .drive { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+  .drive .bar { flex: 1; }
+  details summary { cursor: pointer; list-style: none; }
+  details summary::-webkit-details-marker { display: none; }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(80px); background: var(--text);
+           color: var(--bg); padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+           transition: transform .25s ease; z-index: 9; }
+  .toast.show { transform: translateX(-50%) translateY(0); }
+  .offline { background: var(--bad-soft); color: var(--bad); border-radius: 10px; padding: 10px 14px;
+             margin-bottom: 14px; font-weight: 600; display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M12 7v7m-3-3 3 3 3-3"/></svg>
+    </div>
+    <div>
+      <h1>Phone Backup</h1>
+      <div class="sub" id="drivetxt">Checking drive…</div>
+    </div>
+    <span class="pill" id="pill"><span class="dot"></span><span id="pilltxt">Starting</span></span>
+    <div class="spacer"></div>
+    <button id="pausebtn" onclick="togglePause()">Pause</button>
+    <button class="primary" onclick="act({action:'backup_now'}, 'Checking phones for new files…')">Back up now</button>
+  </header>
+
+  <div class="offline" id="offline">The backup program isn't running. Start it from the Start menu or double-click Install.bat.</div>
+
+  <div class="grid">
+    <div class="stack">
+      <section class="card">
+        <h2>Current activity</h2>
+        <div id="activity"></div>
+      </section>
+
+      <section class="card">
+        <h2>Phones <span class="r"></span></h2>
+        <div id="newphones"></div>
+        <div id="phones"></div>
+      </section>
+
+      <section class="card">
+        <details id="settingsbox">
+          <summary><h2 style="margin:0">Settings <span class="r sub">click to open</span></h2></summary>
+          <div class="form" style="margin-top:14px" id="form">
+            <div><label>Backup drive name</label><input type="text" id="s_drive_label"></div>
+            <div><label>Main folder on the drive</label><input type="text" id="s_backup_folder"></div>
+            <div class="full"><label class="toggle"><input type="checkbox" id="s_sort_by_date"> Sort Pictures and Videos into Year / Month folders (applies to new files)</label></div>
+            <div class="full"><label class="toggle"><input type="checkbox" id="s_wireless"> Back up over Wi-Fi when the cable is not plugged in</label></div>
+            <div><label>Check for new files every (minutes, while connected)</label><input type="number" min="1" id="s_rescan_minutes"></div>
+            <div></div>
+            <div><label>Skip these phone folders (one per line)</label><textarea id="s_exclude_paths"></textarea></div>
+            <div><label>Skip files/folders named (one per line, * allowed)</label><textarea id="s_exclude_names"></textarea></div>
+            <div class="full actions"><button class="primary" onclick="saveSettings()">Save settings</button>
+              <button onclick="fillSettings(true)">Undo changes</button></div>
+          </div>
+        </details>
+      </section>
+    </div>
+
+    <div class="stack">
+      <section class="card">
+        <h2>Recently backed up</h2>
+        <div class="list" id="recent"></div>
+      </section>
+      <section class="card">
+        <h2>Log <span class="r"><button class="small" onclick="act({action:'open_log'})">Open full log</button></span></h2>
+        <div class="log" id="log"></div>
+      </section>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const CAT = {
+  Pictures: ['#8b5cf6','IMG'], Videos: ['#ef4444','VID'], Audio: ['#10b981','AUD'], Documents: ['#3b82f6','DOC'],
+  Archives: ['#f59e0b','ZIP'], Apps: ['#14b8a6','APK'], Other: ['#64748b','•••']
+};
+const ORDER = ['Pictures','Videos','Audio','Documents','Archives','Apps','Other'];
+let S = null, settingsFilled = false, lastLogLen = 0;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function fmtB(b) { if (!b) return '0 B'; const u=['B','KB','MB','GB','TB']; let i=0; while (b>=1024 && i<4) { b/=1024; i++; }
+  return (b>=100||i==0 ? b.toFixed(0) : b.toFixed(1)) + ' ' + u[i]; }
+function fmtDur(s) { if (s == null || !isFinite(s)) return '—'; s = Math.round(s);
+  if (s < 60) return s + 's'; if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
+  return Math.floor(s/3600) + 'h ' + Math.floor(s%3600/60) + 'm'; }
+function ago(t) { if (!t) return 'never'; const d = (S ? S.now : Date.now()/1000) - t;
+  if (d < 60) return 'just now'; if (d < 3600) return Math.floor(d/60) + ' min ago';
+  if (d < 86400) return Math.floor(d/3600) + ' h ago';
+  return new Date(t*1000).toLocaleDateString(undefined, {month:'short', day:'numeric'}); }
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); }
+
+async function act(body, msg) {
+  try {
+    const r = await fetch('/api/action', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json();
+    if (!j.ok) { toast(j.error || 'Something went wrong'); return false; }
+    if (msg) toast(msg);
+    refresh(); return true;
+  } catch (e) { toast('Backup program is not running'); return false; }
+}
+function togglePause() { act({action: S && S.paused ? 'resume' : 'pause'}, S && S.paused ? 'Resumed' : 'Paused — progress is kept'); }
+
+function renderHeader() {
+  const p = $('pill'), d = S.drive;
+  let cls = 'ok', txt = 'Up to date';
+  if (S.paused) { cls = 'warn'; txt = 'Paused'; }
+  else if (!d.ok) { cls = 'bad'; txt = 'Drive not connected'; }
+  else if (S.progress) { cls = 'busy'; txt = 'Backing up'; }
+  else if (/checking/i.test(S.status)) { cls = 'busy'; txt = 'Checking files'; }
+  else if (/waiting for phone/i.test(S.status)) { cls = ''; txt = 'Waiting for phone'; }
+  else if (/full/i.test(S.status)) { cls = 'bad'; txt = 'Drive full'; }
+  p.className = 'pill ' + cls; $('pilltxt').textContent = txt;
+  $('pausebtn').textContent = S.paused ? 'Resume' : 'Pause';
+  if (d.ok && d.total) {
+    const used = d.total - d.free;
+    $('drivetxt').innerHTML = `Saving to <b>${esc(d.path)}</b> · ${fmtB(d.free)} free of ${fmtB(d.total)}`;
+  } else {
+    $('drivetxt').innerHTML = `Plug in the drive named <b>${esc(d.label)}</b> to start backing up`;
+  }
+}
+
+function renderActivity() {
+  const a = $('activity'), p = S.progress;
+  if (!p) {
+    let big = 'Everything is backed up', small = S.status;
+    if (S.paused) { big = 'Backups are paused'; small = 'Press Resume to continue where it stopped.'; }
+    else if (!S.drive.ok) { big = 'Waiting for the backup drive'; small = `Connect the drive named “${S.drive.label}”.`; }
+    else if (/waiting for phone/i.test(S.status)) { big = 'No phone connected'; small = 'Plug in by cable, or connect to the same Wi-Fi.'; }
+    else if (/checking/i.test(S.status)) { big = 'Looking for new files…'; small = S.status; }
+    a.innerHTML = `<div class="idle"><div class="big">${esc(big)}</div>${esc(small)}</div>`;
+    return;
+  }
+  const pct = p.bytes_total ? Math.min(100, p.done / p.bytes_total * 100) : 0;
+  const fpct = p.file_size ? Math.min(100, p.file_done / p.file_size * 100) : 100;
+  a.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">
+      <div><b style="font-size:16px">${esc(p.phone)}</b> <span class="sub">via ${esc(p.via)}</span></div>
+      <b style="font-size:22px;font-variant-numeric:tabular-nums">${pct.toFixed(1)}%</b>
+    </div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="now-file"><span class="n">${esc(p.file)}</span><span class="sub" style="white-space:nowrap">${fmtB(p.file_done)} / ${fmtB(p.file_size)}</span></div>
+    <div class="bar thin"><i style="width:${fpct}%;background:${(CAT[p.category]||CAT.Other)[0]}"></i></div>
+    <div class="kv">
+      <div><b>${p.index.toLocaleString()} / ${p.total.toLocaleString()}</b><span>files</span></div>
+      <div><b>${fmtB(p.done)}</b><span>of ${fmtB(p.bytes_total)}</span></div>
+      <div><b>${p.speed > 1000 ? fmtB(p.speed) + '/s' : '—'}</b><span>speed</span></div>
+      <div><b>${fmtDur(p.eta)}</b><span>time left</span></div>
+    </div>`;
+}
+
+function renderPhones() {
+  const np = $('newphones');
+  np.innerHTML = S.unknown.map(u => `
+    <div class="new-phone">
+      <span><b>New phone connected:</b> ${esc(u.model)} <span class="sub">(${esc(u.serial)})</span></span>
+      <input type="text" id="new_${esc(u.serial)}" value="${esc(u.model)}" style="width:180px" placeholder="Folder name">
+      <button class="primary small" onclick="addPhone('${esc(u.serial)}')">Back up this phone</button>
+    </div>`).join('');
+  const el = $('phones');
+  if (!S.phones.length) { el.innerHTML = '<div class="empty">No phones added yet. Plug one in with USB debugging on.</div>'; return; }
+  // don't redraw while user is renaming
+  if (el.querySelector('input:focus')) return;
+  el.innerHTML = S.phones.map(ph => {
+    const st = ph.stats, cats = st.categories || {};
+    const conn = ph.connected ? `<span class="pill ok"><span class="dot"></span>${esc(ph.via)}</span>`
+                              : `<span class="pill"><span class="dot"></span>Not connected</span>`;
+    const chips = ORDER.filter(c => cats[c]).map(c => `
+      <div class="cat" title="Open ${c} folder" onclick="act({action:'open_folder',serial:'${esc(ph.serial)}',category:'${c}'})">
+        <div class="t"><i style="background:${CAT[c][0]}"></i>${c}</div>
+        <b>${cats[c].count.toLocaleString()}</b><small>${fmtB(cats[c].size)}</small>
+      </div>`).join('') || '<div class="empty">Nothing backed up yet.</div>';
+    return `<div class="phone">
+      <div class="phone-top"><span class="name">${esc(ph.name)}</span>
+        <span class="model">${esc(ph.model)} · ${esc(ph.serial)}</span><span class="spacer"></span>${conn}</div>
+      <div class="phone-meta">${st.files.toLocaleString()} files · ${fmtB(st.size)} backed up · last new file ${ago(st.last)}</div>
+      <div class="cats">${chips}</div>
+      <div class="actions" id="act_${esc(ph.serial)}">
+        <button class="small" onclick="act({action:'open_folder',serial:'${esc(ph.serial)}'})">Open folder</button>
+        <button class="small" onclick="renamePhone('${esc(ph.serial)}')">Rename</button>
+        <button class="small danger" onclick="removePhone('${esc(ph.serial)}')">Stop backing up</button>
+      </div></div>`;
+  }).join('');
+}
+
+function addPhone(sn) { const v = $('new_' + sn).value.trim(); if (!v) return toast('Enter a folder name');
+  act({action:'add_phone', serial: sn, name: v}, 'Phone added — backup starting'); }
+function renamePhone(sn) {
+  const ph = S.phones.find(p => p.serial === sn);
+  const box = $('act_' + sn);
+  box.innerHTML = `<input type="text" id="ren_${esc(sn)}" value="${esc(ph.name)}" style="width:200px">
+    <button class="primary small" onclick="doRename('${esc(sn)}')">Save</button>
+    <button class="small" onclick="refresh(true)">Cancel</button>
+    <span class="sub">A new name starts a new folder on the drive.</span>`;
+  $('ren_' + sn).focus();
+}
+function doRename(sn) { act({action:'rename_phone', serial: sn, name: $('ren_' + sn).value}, 'Renamed'); $('ren_' + sn).blur(); }
+function removePhone(sn) {
+  const ph = S.phones.find(p => p.serial === sn);
+  if (confirm(`Stop backing up “${ph.name}”?\n\nFiles already on the drive are kept.`))
+    act({action:'remove_phone', serial: sn}, 'Phone removed');
+}
+
+function renderRecent() {
+  const el = $('recent');
+  if (!S.recent.length) { el.innerHTML = '<div class="empty">Files copied in this session will show up here.</div>'; return; }
+  el.innerHTML = S.recent.map(r => { const c = CAT[r.category] || CAT.Other;
+    return `<div class="row"><span class="ic" style="background:${c[0]}">${c[1]}</span>
+      <span class="nm" title="${esc(r.name)}">${esc(r.name)}</span>
+      <span class="mt">${fmtB(r.size)} · ${ago(r.time)}</span></div>`; }).join('');
+}
+
+function renderLog() {
+  const el = $('log');
+  const key = S.log.length + (S.log[S.log.length-1] || '');
+  if (key === lastLogLen) return; lastLogLen = key;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+  el.innerHTML = S.log.map(l => {
+    const cls = /ERROR/.test(l) ? 'e' : /WARNING/.test(l) ? 'w' : '';
+    return `<div class="${cls}">${esc(l.replace(/^\d{4}-\d\d-\d\d /, ''))}</div>`; }).join('') || 'No log yet.';
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function fillSettings(force) {
+  if (settingsFilled && !force) return; settingsFilled = true;
+  const s = S.settings;
+  $('s_drive_label').value = s.drive_label; $('s_backup_folder').value = s.backup_folder;
+  $('s_sort_by_date').checked = s.sort_by_date; $('s_wireless').checked = s.wireless;
+  $('s_rescan_minutes').value = s.rescan_minutes;
+  $('s_exclude_paths').value = s.exclude_paths.join('\n'); $('s_exclude_names').value = s.exclude_names.join('\n');
+}
+function saveSettings() {
+  act({action:'save_settings', settings: {
+    drive_label: $('s_drive_label').value, backup_folder: $('s_backup_folder').value,
+    sort_by_date: $('s_sort_by_date').checked, wireless: $('s_wireless').checked,
+    rescan_minutes: parseInt($('s_rescan_minutes').value || '10'),
+    exclude_paths: $('s_exclude_paths').value.split('\n'), exclude_names: $('s_exclude_names').value.split('\n')
+  }}, 'Settings saved').then(ok => { if (ok) settingsFilled = false; });
+}
+
+async function refresh(forcePhones) {
+  try {
+    const r = await fetch('/api/status', {cache: 'no-store'});
+    S = await r.json();
+    $('offline').style.display = 'none';
+  } catch (e) { $('offline').style.display = 'block'; return; }
+  renderHeader(); renderActivity(); renderPhones(); renderRecent(); renderLog(); fillSettings();
+}
+refresh(); setInterval(refresh, 1000);
+</script>
+</body>
+</html>
