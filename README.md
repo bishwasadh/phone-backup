@@ -1,6 +1,6 @@
 # Phone Backup
 
-Automatically copies everything from your Android phone to an external drive on a Windows PC,
+Automatically copies everything from your Android phone (and the camera roll of your iPhone) to an external drive on a Windows PC,
 sorted into folders by file type — over a USB cable (no internet needed) or over Wi-Fi.
 
 ```
@@ -56,6 +56,16 @@ The first time a phone is plugged in by cable, the program turns on ADB-over-Wi-
 the phone's IP. After that, it connects over Wi-Fi whenever the cable is unplugged. Android turns this off
 when the phone restarts — plug it in by cable once and it's back. Only PCs you've already approved on the
 phone can connect.
+
+### iPhones
+1. Install the free **Apple Devices** app from the Microsoft Store (it provides the driver), and run **Install.bat** again.
+2. Plug the iPhone in by cable, unlock it and tap **Trust**.
+3. It appears on the dashboard like any phone (or is added automatically if `auto_name` is set).
+
+Only the camera roll (photos, videos, screenshots) is reachable — Apple does not allow access to anything
+else. After the first cable backup the iPhone is also backed up over Wi-Fi when on the same network.
+Files you already copied another way (e.g. with LocalSend) can be skipped: list their folder in
+`iphone_skip_if_found_in`.
 
 ## Settings (`config.json`)
 

@@ -61,6 +61,10 @@ class Dashboard:
                 res["files"] += 1
                 res["size"] += size or 0
             res["last"] = con.execute("SELECT MAX(copied_at) FROM files").fetchone()[0]
+            try:   # files found already on the drive (e.g. sent with LocalSend); table may not exist yet
+                res["elsewhere"] = con.execute("SELECT COUNT(*) FROM elsewhere").fetchone()[0]
+            except sqlite3.Error:
+                res["elsewhere"] = 0
             con.close()
         except sqlite3.Error:
             return empty
@@ -107,12 +111,14 @@ class Dashboard:
             info = e.present_info.get(sn)
             phones.append({"serial": sn, "name": name, "model": e.models.get(sn, ""),
                            "connected": bool(info), "via": info["via"] if info else None,
+                           "kind": e.kinds.get(sn, "android"), "needs_trust": sn in e.needs_trust,
                            "stats": self.phone_stats(name)})
         return {
             "status": e.status, "paused": e.paused.is_set(), "drive": drive,
             "progress": prog, "phones": phones,
             "unknown": [{"serial": s, "model": m} for s, m in e.unknown.items()],
             "recent": list(e.recent)[:40], "errors": list(e.errors), "log": self.log_tail(),
+            "ios_problem": e.ios_problem,
             "settings": {k: cfg[k] for k in ("drive_label", "backup_folder", "sort_by_date", "wireless",
                                              "rescan_minutes", "exclude_paths", "exclude_names")},
             "now": time.time(),

@@ -260,7 +260,7 @@ function renderActivity() {
 
 function renderPhones() {
   const np = $('newphones');
-  np.innerHTML = S.unknown.map(u => `
+  np.innerHTML = (S.ios_problem ? `<div class="new-phone"><span><b>iPhone:</b> ${esc(S.ios_problem)}</span></div>` : '') + S.unknown.map(u => `
     <div class="new-phone">
       <span><b>New phone connected:</b> ${esc(u.model)} <span class="sub">(${esc(u.serial)})</span></span>
       <input type="text" id="new_${esc(u.serial)}" value="${esc(u.model)}" style="width:180px" placeholder="Folder name">
@@ -272,8 +272,10 @@ function renderPhones() {
   if (el.querySelector('input:focus')) return;
   el.innerHTML = S.phones.map(ph => {
     const st = ph.stats, cats = st.categories || {};
-    const conn = ph.connected ? `<span class="pill ok"><span class="dot"></span>${esc(ph.via)}</span>`
+    const conn = ph.needs_trust ? `<span class="pill"><span class="dot"></span>Unlock iPhone and tap Trust</span>`
+               : ph.connected ? `<span class="pill ok"><span class="dot"></span>${esc(ph.via)}</span>`
                               : `<span class="pill"><span class="dot"></span>Not connected</span>`;
+    const ew = st.elsewhere ? ` · ${st.elsewhere.toLocaleString()} skipped (already on the drive)` : '';
     const chips = ORDER.filter(c => cats[c]).map(c => `
       <div class="cat" title="Open ${c} folder" onclick="act({action:'open_folder',serial:'${esc(ph.serial)}',category:'${c}'})">
         <div class="t"><i style="background:${CAT[c][0]}"></i>${c}</div>
@@ -282,7 +284,7 @@ function renderPhones() {
     return `<div class="phone">
       <div class="phone-top"><span class="name">${esc(ph.name)}</span>
         <span class="model">${esc(ph.model)} · ${esc(ph.serial)}</span><span class="spacer"></span>${conn}</div>
-      <div class="phone-meta">${st.files.toLocaleString()} files · ${fmtB(st.size)} backed up · last new file ${ago(st.last)}</div>
+      <div class="phone-meta">${st.files.toLocaleString()} files · ${fmtB(st.size)} backed up · last new file ${ago(st.last)}${ew}</div>
       <div class="cats">${chips}</div>
       <div class="actions" id="act_${esc(ph.serial)}">
         <button class="small" onclick="act({action:'open_folder',serial:'${esc(ph.serial)}'})">Open folder</button>

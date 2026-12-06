@@ -19,5 +19,14 @@
     ".pending-*",
     ".Trash",
     ".cache"
-  ]
+  ],
+  "iphone": true,
+  "iphone_folders": [
+    "/DCIM"
+  ],
+  "iphone_skip_ext": [
+    "aae"
+  ],
+  "iphone_skip_if_found_in": [],
+  "auto_name": {}
 }

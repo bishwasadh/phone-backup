@@ -56,6 +56,15 @@ DEFAULT_CONFIG = {
     "rescan_minutes": 10,
     "exclude_paths": ["Android/data", "Android/obb"],
     "exclude_names": [".thumbnails", ".trashed-*", ".pending-*", ".Trash", ".cache"],
+    # ---- iPhone (see iphone.py)
+    "iphone": True,                    # look for iPhones (needs pymobiledevice3 + Apple Devices app)
+    "iphone_folders": ["/DCIM"],       # camera roll; Apple exposes nothing else useful
+    "iphone_skip_ext": ["aae"],        # photo-edit sidecar files
+    # Folders already holding iPhone files copied some other way (e.g. LocalSend).
+    # Relative paths are on the backup drive (D:\iphone -> "iphone"). Matching files are not copied again.
+    "iphone_skip_if_found_in": [],
+    # Name to give the first new iPhone that connects, e.g. {"iphone": "15 Pro Max"} (removed once used).
+    "auto_name": {},
 }
 
 CATEGORIES = {
@@ -69,6 +78,11 @@ CATEGORIES = {
 EXT_TO_CAT = {e: cat for cat, exts in CATEGORIES.items() for e in exts.split()}
 
 log = logging.getLogger("phone_backup")
+
+try:
+    import iphone          # optional: iPhone support
+except Exception:          # pragma: no cover - never let iPhone code stop Android backups
+    iphone = None
 
 
 # --------------------------------------------------------------------------- helpers
@@ -147,12 +161,77 @@ def find_drive(label: str) -> str | None:
     return None
 
 
-def file_md5(path: Path) -> str:
-    h = hashlib.md5()
+def file_md5(path: Path, algo: str = "md5") -> str:
+    h = hashlib.new(algo)
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+QUICK = BLOCK  # bytes hashed at each end of a file for a quick "same content?" check
+
+
+def quick_hash_local(path: Path, size: int) -> str:
+    n = min(size, QUICK)
+    with open(path, "rb") as f:
+        head = f.read(n)
+        f.seek(size - n)
+        tail = f.read(n)
+    return hashlib.sha1(head).hexdigest() + ":" + hashlib.sha1(tail).hexdigest()
+
+
+_DUP_SUFFIX = re.compile(r"(-\d+| \(\d+\))$")
+
+
+def name_key(name: str) -> tuple[str, str]:
+    """'IMG_2207-2.mov' and 'IMG_2207.MOV' -> ('img_2207', 'Videos')."""
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return _DUP_SUFFIX.sub("", stem).lower(), category(name)
+
+
+class KnownCopies:
+    """Files already on the drive outside the backup folder (e.g. sent earlier with LocalSend).
+    A phone file counts as already there if it has the same size and the same first and last
+    1 MiB, or the same name (ignoring '-2' / ' (2)' copies) and the same date to within 2 s."""
+
+    def __init__(self, folders: list[Path]):
+        self.by_size: dict[int, list[Path]] = {}
+        self.by_name: dict[tuple[str, str], list[tuple[Path, int]]] = {}
+        self.qcache: dict[Path, str] = {}
+        self.count = 0
+        for folder in folders:
+            for dirpath, _, names in os.walk(folder):
+                for n in names:
+                    p = Path(dirpath) / n
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    self.count += 1
+                    self.by_size.setdefault(st.st_size, []).append(p)
+                    self.by_name.setdefault(name_key(n), []).append((p, int(st.st_mtime)))
+
+    def match(self, dev, remote: str, name: str, size: int, mtime: int) -> tuple[str, str] | None:
+        cands = self.by_size.get(size) if size > 0 else None
+        if cands:
+            try:
+                qh = dev.quick_hash(remote, size)
+            except Exception:
+                qh = None
+            if qh:
+                for p in cands:
+                    if p not in self.qcache:
+                        try:
+                            self.qcache[p] = quick_hash_local(p, size)
+                        except OSError:
+                            self.qcache[p] = ""
+                    if self.qcache[p] == qh:
+                        return str(p), "same content"
+        for p, mt in self.by_name.get(name_key(name), []):
+            if abs(mt - mtime) <= 2:
+                return str(p), "same name and date"
+        return None
 
 
 # --------------------------------------------------------------------------- adb
@@ -196,6 +275,124 @@ def is_wireless(transport: str) -> bool:
     return ":" in transport or "._adb" in transport
 
 
+def looks_like_udid(serial: str) -> bool:
+    """iPhone UDIDs: 00008130-001A2B3C4D5E001E (newer) or 40 hex characters (older)."""
+    return bool(re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-f]{40}", serial))
+
+
+# --------------------------------------------------------------------------- devices
+# backup() and copy_one() talk to a phone only through these small classes, so the
+# same copy/resume/index logic serves Android (adb) and iPhone (AFC, see iphone.py).
+class AdbReader:
+    chunk = 256 * 1024
+
+    def __init__(self, proc: subprocess.Popen):
+        self.proc = proc
+
+    def read(self, n: int) -> bytes:
+        return self.proc.stdout.read(n)
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
+class AndroidDevice:
+    kind = "android"
+
+    def __init__(self, engine: "Engine", serial: str, t: str, wifi: bool):
+        self.e, self.serial, self.t, self.wifi = engine, serial, t, wifi
+
+    @property
+    def via(self) -> str:
+        return "Wi-Fi" if self.wifi else "USB"
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def scan(self):
+        return self.e.scan(self.t)
+
+    def reader(self, remote: str, k: int, size: int):
+        return AdbReader(self.e.adb.exec_out(self.t, f"dd if={rq(remote)} bs={BLOCK} skip={k} 2>/dev/null"))
+
+    def alive(self) -> bool:
+        return self.e.adb.transports().get(self.t) == "device"
+
+    def verify(self, remote: str, part: Path) -> bool:
+        remote_md5 = self.e.adb.shell(self.t, f"md5sum {rq(remote)}", timeout=1800).split(" ")[0]
+        return not remote_md5 or remote_md5 == file_md5(part)
+
+    def quick_hash(self, remote: str, size: int) -> str | None:
+        n = min(size, QUICK)
+        out = self.e.adb.shell(self.t, f"head -c {n} {rq(remote)} | sha1sum; tail -c {n} {rq(remote)} | sha1sum",
+                               timeout=120)
+        hs = re.findall(r"\b[0-9a-f]{40}\b", out)
+        return ":".join(hs) if len(hs) == 2 else None
+
+
+class IOSReader:
+    chunk = 1024 * 1024
+
+    def __init__(self, sess, remote: str, offset: int, size: int):
+        self.sess, self.remote, self.pos, self.size = sess, remote, offset, size
+
+    def read(self, n: int) -> bytes:
+        if self.pos >= self.size:
+            return b""
+        try:
+            data = self.sess.read(self.remote, self.pos, min(n, self.size - self.pos))
+        except Exception:
+            return b""          # disconnected: copy_one sees a short file and checks alive()
+        self.pos += len(data)
+        return data
+
+    def close(self):
+        self.sess.done_with(self.remote)
+
+
+class IOSDevice:
+    kind = "ios"
+
+    def __init__(self, engine: "Engine", serial: str, conn: str):
+        self.e, self.serial, self.conn = engine, serial, conn
+        self.wifi = conn != "USB"
+        self.sess = None
+
+    @property
+    def via(self) -> str:
+        return "Wi-Fi" if self.wifi else "USB"
+
+    def open(self):
+        self.sess = iphone.Session(self.serial, self.conn).open()
+
+    def close(self):
+        if self.sess:
+            self.sess.close()
+            self.sess = None
+
+    def scan(self):
+        skip = {x.lower().lstrip(".") for x in self.e.cfg.get("iphone_skip_ext", [])}
+        return self.sess.scan(self.e.cfg.get("iphone_folders") or ["/DCIM"], skip)
+
+    def reader(self, remote: str, k: int, size: int):
+        return IOSReader(self.sess, remote, k * BLOCK, size)
+
+    def alive(self) -> bool:
+        return self.sess.alive()
+
+    def verify(self, remote: str, part: Path) -> bool:
+        return self.sess.sha1(remote) == file_md5(part, "sha1")
+
+    def quick_hash(self, remote: str, size: int) -> str:
+        n = min(size, QUICK)
+        return self.sess.sha1_range(remote, 0, n) + ":" + self.sess.sha1_range(remote, size - n, n)
+
+
 # --------------------------------------------------------------------------- index
 class Index:
     """Per-phone record of what has been copied (lives next to the backup)."""
@@ -210,7 +407,18 @@ class Index:
             CREATE INDEX IF NOT EXISTS idx_dest ON files(dest_key);
             CREATE TABLE IF NOT EXISTS partial(
                 remote TEXT PRIMARY KEY, size INTEGER, mtime INTEGER);
+            CREATE TABLE IF NOT EXISTS elsewhere(
+                remote TEXT PRIMARY KEY, size INTEGER, mtime INTEGER,
+                path TEXT, how TEXT, found_at INTEGER);
         """)
+
+    def get_elsewhere(self, remote):
+        return self.db.execute("SELECT size, mtime FROM elsewhere WHERE remote=?", (remote,)).fetchone()
+
+    def set_elsewhere(self, remote, size, mtime, path, how):
+        self.db.execute("INSERT OR REPLACE INTO elsewhere VALUES(?,?,?,?,?,?)",
+                        (remote, size, mtime, path, how, int(time.time())))
+        self.db.commit()
 
     def get(self, remote):
         return self.db.execute("SELECT size, mtime, dest FROM files WHERE remote=?", (remote,)).fetchone()
@@ -267,6 +475,12 @@ class Engine:
         self.models: dict[str, str] = {}
         self.drive_root: Path | None = None
         self.errors: deque = deque(maxlen=20)
+        # ---- iPhone
+        self.kinds: dict[str, str] = {}          # serial -> 'android' | 'ios'
+        self.ios_problem: str | None = None      # shown on the dashboard
+        self.ios_logged: set[str] = set()
+        self.ios_model_try: dict[str, float] = {}
+        self.needs_trust: set[str] = set()
 
     # ---- config / paths
     def reload_config(self):
@@ -369,46 +583,122 @@ class Engine:
         if not self.drive_root:
             self.set_status(f"Waiting for drive '{self.cfg['drive_label']}'")
             return
-        present = self.present_phones()
-        phones = self.cfg["phones"]
-        for sn, (t, wifi) in present.items():
+        devs: dict[str, AndroidDevice | IOSDevice] = {}
+        for sn, (t, wifi) in self.present_phones().items():
+            devs[sn] = AndroidDevice(self, sn, t, wifi)
             if sn not in self.models:
                 self.models[sn] = self.adb.shell(t, "getprop ro.product.model", timeout=15) or sn
-        self.present_info = {sn: {"via": "Wi-Fi" if w else "USB", "model": self.models.get(sn, sn)}
-                             for sn, (t, w) in present.items()}
-        self.unknown = {sn: self.models.get(sn, sn) for sn in present if sn not in phones}
+        for udid, conn in self.ios_present().items():
+            devs[udid] = IOSDevice(self, udid, conn)
+            self.ios_model(udid, conn)
+        for sn, d in devs.items():
+            self.kinds[sn] = d.kind
+        self.auto_name(devs)
+        phones = self.cfg["phones"]
+        self.present_info = {sn: {"via": d.via, "model": self.models.get(sn, sn), "kind": d.kind}
+                             for sn, d in devs.items()}
+        self.unknown = {sn: self.models.get(sn, sn) for sn in devs if sn not in phones}
 
         for sn in list(self.wifi_ready):
-            if sn not in present or present[sn][1]:
+            if sn not in devs or devs[sn].wifi:
                 self.wifi_ready.discard(sn)  # USB session ended
-        for sn in present:
+        for sn in devs:
             if sn not in self.present_before:
                 self.last_pass.pop(sn, None)  # newly connected -> scan now
-        self.present_before = set(present)
+        self.present_before = set(devs)
 
-        for sn, (t, wifi) in present.items():
+        for sn in devs:
             if sn not in phones and sn not in self.warned_unknown:
                 self.warned_unknown.add(sn)
-                model = self.adb.shell(t, "getprop ro.product.model", timeout=15)
+                model = self.models.get(sn, sn)
                 log.info("Unknown phone connected: %s (%s) — not backed up.", model, sn)
                 self.notify(f"New phone found: {model}. Open the dashboard to back it up.")
 
         active = False
         for sn, name in phones.items():
-            if sn in present:
-                t, wifi = present[sn]
+            if sn in devs:
+                d = devs[sn]
                 active = True
-                if not wifi and self.cfg["wireless"]:
-                    self.prepare_wireless(sn, t)
+                if d.kind == "android" and not d.wifi and self.cfg["wireless"]:
+                    self.prepare_wireless(sn, d.t)
                     present2 = self.present_phones()
                     if sn not in present2:
                         continue
-                    t, wifi = present2[sn]
-                self.backup(sn, name, t, wifi, root)
-            elif self.cfg["wireless"]:
-                self.try_wireless(sn)
+                    d = AndroidDevice(self, sn, *present2[sn])
+                self.backup(sn, name, d, root)
+            elif self.cfg["wireless"] and self.kinds.get(sn) != "ios" and not looks_like_udid(sn):
+                self.try_wireless(sn)   # iPhones come back over Wi-Fi by themselves
         if not active:
             self.set_status("Waiting for phone")
+
+    # ---- iPhone discovery
+    def ios_present(self) -> dict[str, str]:
+        if not self.cfg.get("iphone", True):
+            return {}
+        if iphone is None or not iphone.AVAILABLE:
+            if "lib" not in self.ios_logged:
+                self.ios_logged.add("lib")
+                log.info("iPhone support is off: pymobiledevice3 is not installed (run Install.bat).")
+            self.ios_problem = "iPhone support needs one more install step: run Install.bat."
+            return {}
+        try:
+            devs = iphone.list_devices()
+            self.ios_problem = None
+            return devs
+        except iphone.NoAppleService:
+            if "svc" not in self.ios_logged:
+                self.ios_logged.add("svc")
+                log.info("iPhone support: Apple Mobile Device Service not found — install the "
+                         "'Apple Devices' app from the Microsoft Store.")
+            self.ios_problem = "To back up iPhones, install the free Apple Devices app from the Microsoft Store."
+            return {}
+        except Exception as ex:
+            if "other" not in self.ios_logged:
+                self.ios_logged.add("other")
+                log.warning("Could not look for iPhones: %s", ex)
+            return {}
+
+    def ios_model(self, udid: str, conn: str):
+        """Learn an iPhone's model once (also triggers the 'Trust This Computer' prompt)."""
+        if udid in self.models and udid not in self.needs_trust:
+            return
+        now = time.time()
+        if now - self.ios_model_try.get(udid, 0) < 15:
+            return
+        self.ios_model_try[udid] = now
+        sess = iphone.Session(udid, conn)
+        try:
+            sess.open(with_afc=False)
+            self.models[udid] = sess.model
+            self.needs_trust.discard(udid)
+        except iphone.NeedsTrust:
+            self.models.setdefault(udid, "iPhone")
+            if udid not in self.needs_trust:
+                self.needs_trust.add(udid)
+                log.info("iPhone %s: waiting for 'Trust This Computer' on the phone.", udid)
+                self.notify("iPhone connected: unlock it and tap Trust.")
+        except Exception as ex:
+            self.models.setdefault(udid, "iPhone")
+            log.info("iPhone %s: could not connect yet (%s).", udid, ex)
+        finally:
+            sess.close()
+
+    def auto_name(self, devs: dict):
+        """Approve the first new iPhone with a name chosen in advance (config 'auto_name')."""
+        wanted = (self.cfg.get("auto_name") or {}).get("iphone")
+        if not wanted:
+            return
+        for sn, d in devs.items():
+            if d.kind == "ios" and sn not in self.cfg["phones"] and sn not in self.needs_trust:
+                cfg = load_config()
+                cfg["phones"][sn] = wanted
+                cfg.setdefault("auto_name", {}).pop("iphone", None)
+                save_json(CONFIG_PATH, cfg)
+                self.cfg = cfg
+                self.cfg_mtime = CONFIG_PATH.stat().st_mtime
+                log.info("iPhone %s (%s) added as '%s'.", self.models.get(sn, ""), sn, wanted)
+                self.notify(f"iPhone added as '{wanted}' — backup starting.")
+                return
 
     # ---- backup
     def scan(self, t: str) -> list[tuple[str, int, int]]:
@@ -450,24 +740,51 @@ class Engine:
                     return rel, True
             n += 1
 
-    def backup(self, sn: str, name: str, t: str, wifi: bool, root: Path):
+    def known_copies(self, root: Path) -> KnownCopies | None:
+        folders = []
+        for f in self.cfg.get("iphone_skip_if_found_in") or []:
+            p = Path(f)
+            p = p if p.is_absolute() else root.parent / f
+            if p.is_dir():
+                folders.append(p)
+        return KnownCopies(folders) if folders else None
+
+    def backup(self, sn: str, name: str, dev, root: Path):
         rescan = self.cfg["rescan_minutes"] * 60
         if time.time() - self.last_pass.get(sn, 0) < rescan:
             self.set_status(f"{name}: up to date")
             return
         phone_dir = root / safe_name(name)
         phone_dir.mkdir(parents=True, exist_ok=True)
-        via = "Wi-Fi" if wifi else "USB"
+        via = dev.via
         self.set_status(f"{name}: checking files ({via})")
+        try:
+            dev.open()
+        except Exception as ex:
+            if iphone is not None and isinstance(ex, iphone.NeedsTrust):
+                self.set_status(f"{name}: unlock the iPhone and tap Trust")
+            else:
+                self.set_status(f"{name}: could not connect — retrying")
+                log.info("%s: could not connect (%s).", name, ex)
+            return
+        if dev.kind == "ios" and not dev.wifi and self.cfg["wireless"] and sn not in self.wifi_ready:
+            self.wifi_ready.add(sn)
+            if dev.sess.enable_wifi():
+                log.info("%s: Wi-Fi backups switched on (phone shows up when on the same Wi-Fi).", name)
         idx = Index(phone_dir / "_backup_index.db")
         try:
-            files = self.scan(t)
+            files = dev.scan()
             todo = []
             for remote, size, mtime in files:
                 rec = idx.get(remote)
                 if rec and rec[0] == size and rec[1] == mtime:
                     continue
+                ew = idx.get_elsewhere(remote)
+                if not rec and ew and ew[0] == size and ew[1] == mtime:
+                    continue                              # already on the drive (e.g. LocalSend)
                 todo.append((remote, size, mtime, rec))
+            known = self.known_copies(root) if (todo and dev.kind == "ios") else None
+            elsewhere = 0
             if not todo:
                 self.last_pass[sn] = time.time()
                 self.set_status(f"{name}: up to date")
@@ -496,6 +813,12 @@ class Engine:
                         idx.done(remote, fname, size, mtime, dup)
                         skipped += 1
                         continue
+                    hit = known.match(dev, remote, fname, size, mtime) if known else None
+                    if hit:                               # already on the drive, copied another way
+                        idx.set_elsewhere(remote, size, mtime, hit[0], hit[1])
+                        log.info("%s: %s already on drive (%s: %s) — not copied.", name, fname, hit[1], hit[0])
+                        elsewhere += 1
+                        continue
                     rel, already = self.choose_dest(idx, phone_dir, fname, size, mtime)
                 if already:
                     idx.done(remote, fname, size, mtime, rel)
@@ -507,7 +830,7 @@ class Engine:
                     self.set_status("Drive full")
                     return
                 self.set_status(f"{name}: {i}/{total} via {via} — {fname}")
-                result = self.copy_one(t, idx, phone_dir, remote, size, mtime, rel)
+                result = self.copy_one(dev, idx, phone_dir, remote, size, mtime, rel)
                 if result == "ok":
                     copied += 1
                     self.recent.appendleft({"time": time.time(), "phone": name, "name": fname,
@@ -522,7 +845,8 @@ class Engine:
                     log.warning("Could not copy %s (attempt %d).", remote, self.failures[remote])
                     self.errors.appendleft({"time": time.time(), "msg": f"Could not copy {fname}"})
             self.last_pass[sn] = time.time()
-            log.info("%s: pass complete — %d copied, %d already backed up.", name, copied, skipped)
+            log.info("%s: pass complete — %d copied, %d already backed up%s.", name, copied, skipped,
+                     f", {elsewhere} already on drive elsewhere" if elsewhere else "")
             if copied:
                 self.notify(f"{name}: {copied} new files backed up.")
             self.set_status(f"{name}: up to date")
@@ -531,8 +855,9 @@ class Engine:
         finally:
             self.progress = None
             idx.close()
+            dev.close()
 
-    def copy_one(self, t, idx: Index, phone_dir: Path, remote, size, mtime, rel) -> str:
+    def copy_one(self, dev, idx: Index, phone_dir: Path, remote, size, mtime, rel) -> str:
         part_dir = phone_dir / "_incomplete"
         part_dir.mkdir(exist_ok=True)
         part = part_dir / (hashlib.sha1(remote.encode("utf-8")).hexdigest()[:24] + ".part")
@@ -555,14 +880,13 @@ class Engine:
             log.info("Resuming %s at %.1f MB", remote, offset / 1e6)
 
         if offset < size:
-            proc = self.adb.exec_out(t, f"dd if={rq(remote)} bs={BLOCK} skip={k} 2>/dev/null")
+            rd = dev.reader(remote, k, size)
             try:
                 with open(part, "ab") as f:
                     while True:
                         if self.stop.is_set() or self.paused.is_set():
-                            proc.kill()
                             return "stopped"
-                        chunk = proc.stdout.read(256 * 1024)
+                        chunk = rd.read(rd.chunk)
                         if not chunk:
                             break
                         f.write(chunk)
@@ -570,9 +894,7 @@ class Engine:
                         if self.progress:
                             self.progress["file_done"] = f.tell()  # 'ab' mode: position = bytes on disk
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+                rd.close()
         else:
             part.touch()
 
@@ -580,14 +902,11 @@ class Engine:
         if got != size:
             if got > size:
                 part.unlink()
-            alive = self.adb.transports().get(t) == "device"
-            return "failed" if alive else "gone"
-        if resumed:
-            remote_md5 = self.adb.shell(t, f"md5sum {rq(remote)}", timeout=1800).split(" ")[0]
-            if remote_md5 and remote_md5 != file_md5(part):
-                log.warning("Checksum mismatch after resume, recopying %s", remote)
-                part.unlink()
-                return "failed"
+            return "failed" if dev.alive() else "gone"
+        if resumed and not dev.verify(remote, part):
+            log.warning("Checksum mismatch after resume, recopying %s", remote)
+            part.unlink()
+            return "failed"
         dest = phone_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         os.replace(part, dest)

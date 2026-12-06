@@ -28,13 +28,16 @@ and wants the assistant to do as much as possible itself.
 
 | File | Role |
 |---|---|
-| `phone_backup.py` | Everything except the dashboard: config, ADB wrapper, phone discovery, Wi-Fi handling, scan, copy/resume, index DB, tray icon, CLI |
+| `phone_backup.py` | Everything except the dashboard and iPhone transport: config, ADB wrapper, device classes (`AndroidDevice`, `IOSDevice`), phone discovery, Wi-Fi handling, scan, copy/resume, index DB, `KnownCopies`, tray icon, CLI |
+| `iphone.py` | iPhone transport on `pymobiledevice3` (AFC): `list_devices()`, `Session` (open/scan/read/sha1). Runs the library's asyncio code on a private loop thread (`call()`) |
 | `dashboard.py` | Local HTTP server (127.0.0.1:8765): `GET /`, `GET /api/status`, `POST /api/action` |
 | `dashboard.html` | Single-page dashboard (vanilla JS, polls `/api/status` every 1 s, light/dark) |
 | `Install.bat` / `Uninstall.bat` | pip install helpers, add/remove startup entry, launch |
 | `config.example.json` | Default settings (real `config.json` is created on first run; git-ignored) |
 | `tests/fake_adb.py` | Fake `adb` that serves a local folder as a phone |
-| `tests/run_tests.py` | End-to-end tests (21 checks) |
+| `tests/run_tests.py` | End-to-end Android tests (21 checks) |
+| `tests/fake_ios.py` | Fake iPhone (folder = media root), selected by `PHONE_BACKUP_FAKE_IOS` |
+| `tests/run_ios_tests.py` | End-to-end iPhone tests (17 checks) |
 
 Runtime files (git-ignored, created next to the program unless `PHONE_BACKUP_DATA` is set):
 `config.json`, `state.json` (last known Wi-Fi IP per phone), `phone_backup.log` (rotating).
@@ -71,10 +74,29 @@ Output = size|mtime|path per line. Paths with invalid UTF-8 are skipped.
 - Complete → `os.replace` into place, set mtime to the phone's, write index row.
 - Returns `ok` / `gone` (device disappeared → stop this pass, resume later) / `failed` / `stopped` (pause/quit).
 
+**iPhones** (`IOSDevice` + `iphone.py`):
+- Found with `pymobiledevice3.usbmux.list_devices()` through Apple Mobile Device Service (installed by the
+  **Apple Devices** app / iTunes). USB preferred over Network. Serial = UDID.
+- First contact opens lockdown with `autopair=True` → phone shows **Trust This Computer** (must be unlocked).
+  Until then `NeedsTrust` → status "unlock the iPhone and tap Trust"; retried every 15 s.
+- `auto_name: {"iphone": "<name>"}` approves the first new iPhone with that folder name, then removes the key.
+- On a USB pass, `set_enable_wifi_connections(True)` once per USB session → the phone later appears as
+  `Network` on the same Wi-Fi (no IP handling needed).
+- Scan: AFC walk of `iphone_folders` (default `/DCIM`), skipping dot-names and `iphone_skip_ext` (`.AAE`).
+  `remote` = AFC path like `/DCIM/100APPLE/IMG_0001.HEIC`; same index, categories and `.part` naming as Android.
+- Copy: `pread` at the 1 MiB-aligned resume offset, 1 MiB per call. Resumed files verified with the phone's own
+  SHA-1 (`get_file_hash`). Disconnect → short read → `alive()` false → `gone` → resumes next time.
+- **Already on the drive** (`KnownCopies`, iPhone only): before copying a new file, folders in
+  `iphone_skip_if_found_in` (relative = on the backup drive, e.g. `iphone` = `D:\iphone`) are checked. Match =
+  same size + same SHA-1 of first and last 1 MiB (hashed on the phone), **or** same name ignoring `-2`/` (2)`
+  suffixes + same category + mtime within 2 s (catches LocalSend re-encodes). Matches are recorded in the
+  `elsewhere` table and never copied; those folders are only read, never changed.
+
 **Index DB** (`_backup_index.db`, per phone):
 ```
 files(remote PK, name, size, mtime, dest, dest_key, copied_at)   -- dest is RELATIVE to the phone folder
 partial(remote PK, size, mtime)
+elsewhere(remote PK, size, mtime, path, how, found_at)   -- iPhone files already on the drive elsewhere
 ```
 `dest` is relative on purpose: the drive letter can change. `dest_key` = lower-case dest (Windows is case-insensitive).
 
@@ -97,13 +119,15 @@ Opened as an Edge app window (`msedge --app=`), falling back to the default brow
    Only replace whole objects or update simple values — don't add long locks around the copy loop.
 6. All subprocesses use `creationflags=NO_WINDOW` (no console windows flashing under `pythonw`).
 7. Dashboard binds to `127.0.0.1` only.
-8. No new runtime dependencies beyond `pystray` and `pillow` unless clearly necessary; if added, update `Install.bat`.
+8. No new runtime dependencies beyond `pystray`, `pillow` and `pymobiledevice3` (pinned `==11.70.0`; its API is async and changes between versions — re-test before bumping) unless clearly necessary; if added, update `Install.bat`.
+10. iPhone code must never break Android backups: `iphone` import is optional and every iPhone call is wrapped.
 9. Run `python3 tests/run_tests.py` before shipping; add a test for any new behaviour.
 
 ## 6. Testing
 
 ```
-python3 tests/run_tests.py
+python3 tests/run_tests.py        # Android (fake adb)
+python3 tests/run_ios_tests.py    # iPhone (fake AFC; also needs fake_adb for the Android side)
 ```
 Uses a temp folder, `PHONE_BACKUP_DATA` (so the real config is never touched), `PHONE_BACKUP_PORT=8799`,
 and `tests/fake_adb.py` (serial `FAKE123`). Needs `sh`, `find`, `stat`, `dd`, `md5sum` → Linux/macOS/WSL/Git Bash.
@@ -121,6 +145,10 @@ Manual run without tray: `python phone_backup.py --console`. One pass: `python p
 
 ## 8. Known limitations
 
+- iPhone: only the camera roll is reachable (Apple's rule). With iCloud Photos + "Optimize iPhone Storage",
+  only small previews are on the phone. Edited photos come as the original (edits live in PhotoData).
+- iPhone Wi-Fi needs Apple Mobile Device Service to see the phone on the network; phone usually must be unlocked or charging.
+
 - Wi-Fi ADB (`tcpip 5555`) is turned off by Android on reboot → needs one USB connection afterwards.
 - If the phone's IP changes while unplugged, Wi-Fi reconnect relies on `adb mdns` (only if Wireless debugging is on).
 - A stalled Wi-Fi transfer waits for adb's own timeout before resuming.
@@ -129,9 +157,8 @@ Manual run without tray: `python phone_backup.py --console`. One pass: `python p
 
 ## 9. Roadmap / ideas
 
-- **iPhone support**: `pymobiledevice3` (AFC) for camera roll (DCIM) over USB, optional Wi-Fi sync;
-  resume via AFC seek; separate `iphone.py` engine feeding the same index/dashboard. Only photos/videos
-  and apps with file sharing are reachable; iCloud "Optimize Storage" leaves only thumbnails on device.
+- iPhone: optional HEIC→JPG / HEVC→H.264 conversion; files from apps with File Sharing (house_arrest);
+  edited photos (`/PhotoData/Mutations`). iCloud mode (download from iCloud Photos).
 - Duplicate detection by content hash across phones.
 - Option to free up space on the phone after verified backup (would need explicit owner approval — see rule 1).
 - Scheduled "quiet hours", bandwidth limit for Wi-Fi.
