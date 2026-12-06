@@ -35,7 +35,7 @@ D:\Phone Backups\
 
 ## Install
 
-1. Download this repo (Code → Download ZIP) and unzip it somewhere permanent, e.g. `Documents\PhoneBackup`.
+1. Download this repo (Code → Download ZIP) and unzip it somewhere permanent, e.g. `Documents\My Programs\Phone Backup`.
 2. Double-click **Install.bat**. It installs two helpers (`pystray`, `pillow`), adds the program to Windows startup, and opens the dashboard.
 3. Plug in your phone. If it's new, the dashboard asks for a folder name → **Back up this phone**.
 
