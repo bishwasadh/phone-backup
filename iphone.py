@@ -56,13 +56,25 @@ _loop: asyncio.AbstractEventLoop | None = None
 _loop_lock = threading.Lock()
 
 
-def call(coro, timeout: float = 120):
+def _get_loop() -> asyncio.AbstractEventLoop:
     global _loop
     with _loop_lock:
         if _loop is None:
             _loop = asyncio.new_event_loop()
             threading.Thread(target=_loop.run_forever, daemon=True, name="iphone-loop").start()
-    return asyncio.run_coroutine_threadsafe(coro, _loop).result(timeout)
+    return _loop
+
+
+def call(coro, timeout: float = 120):
+    return asyncio.run_coroutine_threadsafe(coro, _get_loop()).result(timeout)
+
+
+def submit(coro):
+    """Start a coroutine on the iPhone loop and return a concurrent.futures.Future at once."""
+    return asyncio.run_coroutine_threadsafe(coro, _get_loop())
+
+
+PIECE = 4 * 1024 * 1024   # one AFC read request (library maximum)
 
 
 def _translate(ex: BaseException) -> BaseException:
@@ -107,6 +119,7 @@ class Session:
         self.afc = None
         self.info: dict = {}
         self._open_handles: dict[str, int] = {}
+        self._handle_locks: dict[str, asyncio.Lock] = {}
 
     # ---- open / close
     async def _open(self, with_afc: bool):
@@ -191,8 +204,8 @@ class Session:
             except Exception:
                 continue
             names = [n for n in names if not n.startswith(".")]
-            for i in range(0, len(names), 48):   # stat in parallel batches (AFC multiplexes requests)
-                batch = names[i:i + 48]
+            for i in range(0, len(names), 128):  # stat in parallel batches (AFC multiplexes requests)
+                batch = names[i:i + 128]
                 paths = [posixpath.join(d, n) for n in batch]
                 stats = await asyncio.gather(*(afc.stat(p) for p in paths), return_exceptions=True)
                 for p, n, st in zip(paths, batch, stats):
@@ -215,7 +228,45 @@ class Session:
         except Exception as ex:
             raise ConnectionError(str(ex)) from ex
 
-    # ---- read
+    # ---- parallel reads (used by the engine)
+    async def _handle(self, remote: str) -> int:
+        h = self._open_handles.get(remote)
+        if h is not None:
+            return h
+        lock = self._handle_locks.setdefault(remote, asyncio.Lock())
+        async with lock:
+            h = self._open_handles.get(remote)
+            if h is None:
+                h = await self.afc.fopen(remote, "r")
+                self._open_handles[remote] = h
+            return h
+
+    async def _fetch(self, remote: str, offset: int, length: int) -> bytes:
+        """Read [offset, offset+length) with all 4 MiB pieces requested at once."""
+        h = await self._handle(remote)
+        end = offset + length
+        parts = await asyncio.gather(*(self.afc.pread(h, min(PIECE, end - o), o)
+                                       for o in range(offset, end, PIECE)))
+        return b"".join(parts)
+
+    def fetch(self, remote: str, offset: int, length: int):
+        """Non-blocking: returns a Future with the bytes."""
+        return submit(self._fetch(remote, offset, length))
+
+    async def _release(self, remote: str):
+        self._handle_locks.pop(remote, None)
+        h = self._open_handles.pop(remote, None)
+        if h is not None:
+            try:
+                await self.afc.fclose(h)
+            except Exception:
+                pass
+
+    def release(self, remote: str):
+        """Close the file's handle (non-blocking)."""
+        submit(self._release(remote))
+
+    # ---- simple sequential read (kept for tools/tests)
     async def _read(self, remote: str, offset: int, size: int) -> bytes:
         h = self._open_handles.get(remote)
         if h is None:

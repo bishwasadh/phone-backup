@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0 — 2026-12-07
+- **WhatsApp viewer** (`View WhatsApp.bat`): turns an archived chat backup into offline web pages using
+  `whatsapp-chat-exporter==0.13.1` and the owner's 64-digit key (asked each time, never saved).
+
+## 1.3.0 — 2026-12-07
+- **WhatsApp archive** (Android): `<phone>\WhatsApp\` keeps WhatsApp's media layout and a dated history of its
+  databases. Built from the sorted copies with hard links; nothing is removed. Setting: `whatsapp_archive`.
+
+## 1.2.1 — 2026-12-06
+- Faster: index saved every 50 files / 3 s instead of 3 synced writes per file (big win on USB hard drives);
+  resume records only for files over 16 MiB; 8 MiB write buffer.
+- iPhone: photos prefetched in the background (up to 24 files / 160 MiB ahead); big files read in parallel
+  16 MiB windows. Simulated 40 MB/s link: 27.9 → 38.2 MB/s.
+- Fake iPhone can simulate USB latency/bandwidth for speed tests.
+
 ## 1.2.0 — 2026-12-06
 - **iPhone support** (USB first, Wi-Fi second) via `pymobiledevice3`: camera roll sorted like Android,
   exact resume (SHA-1 verified), auto-approval with a preset folder name (`auto_name`).

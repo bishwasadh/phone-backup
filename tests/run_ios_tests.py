@@ -119,9 +119,9 @@ def main():
     check("no leftover .part files", not any(part_dir.iterdir()))
 
     print("4. Unplugged mid-copy, finishes later")
-    write(cam / "IMG_0008.MOV", os.urandom(6_000_000), t0 + 70)
+    write(cam / "IMG_0008.MOV", os.urandom(40_000_000), t0 + 70)
     proc = subprocess.Popen([sys.executable, str(REPO / "phone_backup.py"), "--console"],
-                            env=dict(env, PHONE_BACKUP_FAKE_IOS_SLOW="0.8"),
+                            env=dict(env, PHONE_BACKUP_FAKE_IOS_MBPS="4"),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(2.0)
     (tmp / "fake_ios_unplugged").write_text("")

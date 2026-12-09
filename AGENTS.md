@@ -66,6 +66,11 @@ Output = size|mtime|path per line. Paths with invalid UTF-8 are skipped.
 - Index has another entry with same name + size + mtime → moved/duplicated on phone → record it pointing to the existing destination, no copy.
 - Otherwise `choose_dest()`: `<Category>\[YYYY\MM\]<safe name>`; on name clash add ` (2)`, ` (3)`…; if a file already exists there with the same size and isn't in the index (index lost), adopt it.
 
+**Speed** (1.2.1): the index commits every 50 files / 3 s with `PRAGMA synchronous=NORMAL` (was 3 synced
+commits per file — the main cost on a USB hard drive); only files > 16 MiB (`RESUME_MIN`) get a `partial`
+row before copying (small files simply restart); `.part` writes use an 8 MiB buffer. A crash loses at most
+the last uncommitted rows; those files are re-adopted by `choose_dest` (same name + size), never duplicated.
+
 **Copy + resume** (`copy_one()`):
 - Stream via `adb exec-out "dd if='<path>' bs=1048576 skip=<k> 2>/dev/null"` into `_incomplete\<sha1(path)[:24]>.part`.
 - On resume, the `.part` is truncated down to a 1 MiB boundary and `dd skip=k` continues from there.
@@ -84,13 +89,28 @@ Output = size|mtime|path per line. Paths with invalid UTF-8 are skipped.
   `Network` on the same Wi-Fi (no IP handling needed).
 - Scan: AFC walk of `iphone_folders` (default `/DCIM`), skipping dot-names and `iphone_skip_ext` (`.AAE`).
   `remote` = AFC path like `/DCIM/100APPLE/IMG_0001.HEIC`; same index, categories and `.part` naming as Android.
-- Copy: `pread` at the 1 MiB-aligned resume offset, 1 MiB per call. Resumed files verified with the phone's own
-  SHA-1 (`get_file_hash`). Disconnect → short read → `alive()` false → `gone` → resumes next time.
+- Copy is pipelined (AFC multiplexes requests on one connection):
+  - small files (≤ 16 MiB): `IOSDevice.hint()` is called with the next ~30 files of the pass and fetches up to
+    24 files / 160 MiB ahead in the background (`Session.fetch` → Future); `IOSPrefetched` hands them over.
+  - big files: `IOSStream` reads 16 MiB windows, 3 in flight, each window = parallel 4 MiB `pread`s,
+    starting at the 1 MiB-aligned resume offset.
+  Resumed files verified with the phone's own SHA-1 (`get_file_hash`). Disconnect → failed future → short
+  file → `alive()` false → `gone` → resumes next time.
 - **Already on the drive** (`KnownCopies`, iPhone only): before copying a new file, folders in
   `iphone_skip_if_found_in` (relative = on the backup drive, e.g. `iphone` = `D:\iphone`) are checked. Match =
   same size + same SHA-1 of first and last 1 MiB (hashed on the phone), **or** same name ignoring `-2`/` (2)`
   suffixes + same category + mtime within 2 s (catches LocalSend re-encodes). Matches are recorded in the
   `elsewhere` table and never copied; those folders are only read, never changed.
+
+**WhatsApp archive** (`archive_whatsapp`, Android only, `whatsapp_archive`): runs at the end of every backup pass
+(also after a disconnect). For indexed files under `Android/media/com.whatsapp/WhatsApp/` it hard links the sorted
+copy into `<phone>\WhatsApp\`: media keeps its path; `Databases\` and `Backups\` go to `History\<file date>[ (n)]\`.
+Works because updates use `os.replace`, so older links keep the old content. Never write into a backed-up file
+in place. The databases stay encrypted; never put the owner's 64-digit key in this repo.
+
+**WhatsApp viewer** (`whatsapp_viewer.py`, run by `View WhatsApp.bat`, which installs the pinned exporter once):
+reads `History\*\Databases\msgstore.db.crypt15`, writes `<phone>\WhatsApp Viewer\` (it may rewrite files there only),
+deletes the decrypted `msgstore.db` afterwards. Increment databases are not read. Test: `tests/run_viewer_tests.py`.
 
 **Index DB** (`_backup_index.db`, per phone):
 ```
@@ -129,6 +149,9 @@ Opened as an Edge app window (`msedge --app=`), falling back to the default brow
 python3 tests/run_tests.py        # Android (fake adb)
 python3 tests/run_ios_tests.py    # iPhone (fake AFC; also needs fake_adb for the Android side)
 ```
+Speed check: `tests/fake_ios.py` can simulate USB with `PHONE_BACKUP_FAKE_IOS_LATENCY` (s per request) and
+`PHONE_BACKUP_FAKE_IOS_MBPS` (shared link speed).
+
 Uses a temp folder, `PHONE_BACKUP_DATA` (so the real config is never touched), `PHONE_BACKUP_PORT=8799`,
 and `tests/fake_adb.py` (serial `FAKE123`). Needs `sh`, `find`, `stat`, `dd`, `md5sum` → Linux/macOS/WSL/Git Bash.
 Windows-only parts (drive-label lookup, tray, startup registry, Edge window) are not covered — check them on the PC.
@@ -159,6 +182,7 @@ Manual run without tray: `python phone_backup.py --console`. One pass: `python p
 
 - iPhone: optional HEIC→JPG / HEVC→H.264 conversion; files from apps with File Sharing (house_arrest);
   edited photos (`/PhotoData/Mutations`). iCloud mode (download from iCloud Photos).
+- Android speed: batch small files through one `adb exec-out tar -cf -` stream instead of one `dd` per file.
 - Duplicate detection by content hash across phones.
 - Option to free up space on the phone after verified backup (would need explicit owner approval — see rule 1).
 - Scheduled "quiet hours", bandwidth limit for Wi-Fi.

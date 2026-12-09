@@ -132,7 +132,32 @@ def main():
     run_once()
     check("no '(2)' copies created", not any(" (3)" in g for g in files_in(pd)), str(files_in(pd)))
 
-    print("7. Dashboard API")
+    print("7. WhatsApp archive")
+    wa = phone / "Android/media/com.whatsapp/WhatsApp"
+    db1 = wa / "Databases/msgstore.db.crypt15"
+    pic = wa / "Media/WhatsApp Images/IMG-WA0001.jpg"
+    write(db1, 40_000)
+    write(pic, 2_000)
+    os.utime(db1, (1_700_000_000, 1_700_000_000))
+    first = db1.read_bytes()
+    run_once()
+    arch = pd / "WhatsApp"
+    apic = arch / "Media/WhatsApp Images/IMG-WA0001.jpg"
+    check("media keeps WhatsApp layout", apic.is_file() and apic.read_bytes() == pic.read_bytes())
+    check("no extra space used (hard link)", apic.is_file() and apic.stat().st_nlink >= 2)
+    write(db1, 900)                                    # newer, much smaller backup
+    pic.unlink()                                       # deleted on the phone
+    run_once()
+    versions = sorted(arch.glob("History/*/Databases/msgstore.db.crypt15"))
+    contents = [v.read_bytes() for v in versions]
+    check("old database kept next to new one", len(versions) == 2 and first in contents
+          and db1.read_bytes() in contents, str(versions))
+    check("deleted media stays in archive", apic.is_file())
+    before = files_in(arch)
+    run_once()
+    check("re-run adds nothing", files_in(arch) == before)
+
+    print("8. Dashboard API")
     write(phone / "DCIM/Camera/VID_slow.mp4", 6_000_000)
     env2 = dict(env, FAKE_ADB_SLOW="0.3")
     proc = subprocess.Popen([sys.executable, str(REPO / "phone_backup.py"), "--console"],

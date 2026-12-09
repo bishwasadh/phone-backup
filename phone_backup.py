@@ -41,6 +41,7 @@ LOG_PATH = DATA_DIR / "phone_backup.log"
 IS_WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
 BLOCK = 1024 * 1024                          # resume granularity (1 MiB)
+RESUME_MIN = 16 * 1024 * 1024                # files above this get a resume record before copying
 PHONE_ROOT = "/storage/emulated/0"           # phone's internal storage
 
 DEFAULT_CONFIG = {
@@ -56,6 +57,8 @@ DEFAULT_CONFIG = {
     "rescan_minutes": 10,
     "exclude_paths": ["Android/data", "Android/obb"],
     "exclude_names": [".thumbnails", ".trashed-*", ".pending-*", ".Trash", ".cache"],
+    # Also keep WhatsApp (Android) in <phone>\\WhatsApp with its own folder layout and database history.
+    "whatsapp_archive": True,
     # ---- iPhone (see iphone.py)
     "iphone": True,                    # look for iPhones (needs pymobiledevice3 + Apple Devices app)
     "iphone_folders": ["/DCIM"],       # camera roll; Apple exposes nothing else useful
@@ -280,6 +283,63 @@ def looks_like_udid(serial: str) -> bool:
     return bool(re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-f]{40}", serial))
 
 
+# --------------------------------------------------------------------------- WhatsApp archive
+WHATSAPP_ROOT = PHONE_ROOT + "/Android/media/com.whatsapp/WhatsApp/"
+WHATSAPP_VERSIONED = ("Databases", "Backups")   # rewritten by WhatsApp: keep every version
+
+
+def archive_whatsapp(idx, phone_dir: Path, files) -> int:
+    """Arrange already backed-up WhatsApp files as <phone>/WhatsApp/. Works only on the drive.
+
+    Media keeps WhatsApp's own layout. Databases go into History/<date of that version>/, so a newer
+    (possibly emptier) backup never replaces an older one. Files are hard links to the sorted copy
+    (no extra space); drives that can't hard link get a real copy. Nothing is ever removed.
+    """
+    added = 0
+    for remote, size, mtime in files:
+        if not remote.startswith(WHATSAPP_ROOT):
+            continue
+        rec = idx.get(remote)
+        if not rec or rec[0] != size or rec[1] != mtime:
+            continue                                  # not copied yet: next pass
+        src = phone_dir / rec[2]
+        try:
+            if src.stat().st_size != size:
+                continue
+        except OSError:
+            continue
+        parts = [safe_name(x) for x in remote[len(WHATSAPP_ROOT):].split("/")]
+        versioned = parts[0] in WHATSAPP_VERSIONED
+        day = time.strftime("%Y-%m-%d", time.localtime(mtime))
+        n = 1
+        while True:
+            tag = "" if n == 1 else f" ({n})"
+            if versioned:
+                dest = phone_dir.joinpath("WhatsApp", "History", day + tag, *parts)
+            else:
+                name = Path(parts[-1])
+                dest = phone_dir.joinpath("WhatsApp", *parts[:-1], name.stem + tag + name.suffix)
+            try:
+                st = dest.stat()
+            except FileNotFoundError:
+                break
+            if st.st_size == size and abs(st.st_mtime - mtime) <= 2:
+                dest = None                           # this version is already archived
+                break
+            n += 1
+        if dest is None:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(src, dest)
+        except OSError:
+            tmp = dest.with_name(dest.name + ".tmp")
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dest)
+        added += 1
+    return added
+
+
 # --------------------------------------------------------------------------- devices
 # backup() and copy_one() talk to a phone only through these small classes, so the
 # same copy/resume/index logic serves Android (adb) and iPhone (AFC, see iphone.py).
@@ -314,6 +374,9 @@ class AndroidDevice:
     def close(self):
         pass
 
+    def hint(self, upcoming):
+        pass
+
     def scan(self):
         return self.e.scan(self.t)
 
@@ -335,33 +398,92 @@ class AndroidDevice:
         return ":".join(hs) if len(hs) == 2 else None
 
 
-class IOSReader:
-    chunk = 1024 * 1024
+class IOSStream:
+    """Big iPhone file: read in 16 MiB windows, several windows in flight, so USB never idles
+    while the previous window is written to the drive."""
+    WINDOW = 16 * 1024 * 1024
+    AHEAD = 3
+    chunk = WINDOW
 
     def __init__(self, sess, remote: str, offset: int, size: int):
-        self.sess, self.remote, self.pos, self.size = sess, remote, offset, size
+        self.sess, self.remote, self.next, self.size = sess, remote, offset, size
+        self.q: deque = deque()
+        self.fill()
+
+    def fill(self):
+        while len(self.q) < self.AHEAD and self.next < self.size:
+            n = min(self.WINDOW, self.size - self.next)
+            self.q.append(self.sess.fetch(self.remote, self.next, n))
+            self.next += n
 
     def read(self, n: int) -> bytes:
-        if self.pos >= self.size:
+        if not self.q:
             return b""
         try:
-            data = self.sess.read(self.remote, self.pos, min(n, self.size - self.pos))
+            data = self.q.popleft().result(timeout=300)
         except Exception:
             return b""          # disconnected: copy_one sees a short file and checks alive()
-        self.pos += len(data)
+        self.fill()
         return data
 
     def close(self):
-        self.sess.done_with(self.remote)
+        for f in self.q:
+            f.cancel()
+        self.q.clear()
+        self.sess.release(self.remote)
+
+
+class IOSPrefetched:
+    """Small iPhone file that was already requested in the background."""
+    chunk = 0
+
+    def __init__(self, sess, remote: str, fut):
+        self.sess, self.remote, self.fut = sess, remote, fut
+
+    def read(self, n: int) -> bytes:
+        if self.fut is None:
+            return b""
+        try:
+            data = self.fut.result(timeout=300)
+        except Exception:
+            data = b""
+        self.fut = None
+        return data
+
+    def close(self):
+        if self.fut is not None:
+            self.fut.cancel()
+        self.sess.release(self.remote)
 
 
 class IOSDevice:
     kind = "ios"
 
+    SMALL = 16 * 1024 * 1024          # files up to this size are prefetched whole
+    PREFETCH_FILES = 24
+    PREFETCH_BYTES = 160 * 1024 * 1024
+
     def __init__(self, engine: "Engine", serial: str, conn: str):
         self.e, self.serial, self.conn = engine, serial, conn
         self.wifi = conn != "USB"
         self.sess = None
+        self.pref: dict[str, tuple] = {}  # remote -> (Future, size)
+
+    def hint(self, upcoming: list[tuple[str, int]]):
+        """Start fetching the next small files in the background while the current one is written."""
+        keep = {r for r, _ in upcoming}
+        for r in [r for r in self.pref if r not in keep]:   # passed or skipped: drop
+            fut, _ = self.pref.pop(r)
+            fut.cancel()
+            self.sess.release(r)
+        inflight = sum(s for _, s in self.pref.values())
+        for r, s in upcoming:
+            if s > self.SMALL or r in self.pref:
+                continue
+            if len(self.pref) >= self.PREFETCH_FILES or inflight + s > self.PREFETCH_BYTES:
+                break
+            self.pref[r] = (self.sess.fetch(r, 0, s), s)
+            inflight += s
 
     @property
     def via(self) -> str:
@@ -372,6 +494,9 @@ class IOSDevice:
 
     def close(self):
         if self.sess:
+            for fut, _ in self.pref.values():
+                fut.cancel()
+            self.pref.clear()
             self.sess.close()
             self.sess = None
 
@@ -380,7 +505,12 @@ class IOSDevice:
         return self.sess.scan(self.e.cfg.get("iphone_folders") or ["/DCIM"], skip)
 
     def reader(self, remote: str, k: int, size: int):
-        return IOSReader(self.sess, remote, k * BLOCK, size)
+        hit = self.pref.pop(remote, None)
+        if hit and k == 0:
+            return IOSPrefetched(self.sess, remote, hit[0])
+        if hit:
+            hit[0].cancel()
+        return IOSStream(self.sess, remote, k * BLOCK, size)
 
     def alive(self) -> bool:
         return self.sess.alive()
@@ -397,8 +527,16 @@ class IOSDevice:
 class Index:
     """Per-phone record of what has been copied (lives next to the backup)."""
 
+    FLUSH_EVERY = 50      # files
+    FLUSH_SECONDS = 3.0
+
     def __init__(self, path: Path):
         self.db = sqlite3.connect(str(path))
+        # Fewer disk syncs: a crash can lose at most the last few uncommitted rows, and those files
+        # are re-adopted (same name + size already at the destination), never copied twice.
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.pending = 0
+        self.last_flush = time.time()
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS files(
                 remote TEXT PRIMARY KEY, name TEXT, size INTEGER, mtime INTEGER,
@@ -418,7 +556,7 @@ class Index:
     def set_elsewhere(self, remote, size, mtime, path, how):
         self.db.execute("INSERT OR REPLACE INTO elsewhere VALUES(?,?,?,?,?,?)",
                         (remote, size, mtime, path, how, int(time.time())))
-        self.db.commit()
+        self.pending += 1
 
     def get(self, remote):
         return self.db.execute("SELECT size, mtime, dest FROM files WHERE remote=?", (remote,)).fetchone()
@@ -435,17 +573,27 @@ class Index:
         self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?)",
                         (remote, name, size, mtime, dest, dest.lower(), int(time.time())))
         self.db.execute("DELETE FROM partial WHERE remote=?", (remote,))
+        self.pending += 1
+        if self.pending >= self.FLUSH_EVERY or time.time() - self.last_flush > self.FLUSH_SECONDS:
+            self.flush()
+
+    def flush(self):
         self.db.commit()
+        self.pending = 0
+        self.last_flush = time.time()
 
     def get_partial(self, remote):
         return self.db.execute("SELECT size, mtime FROM partial WHERE remote=?", (remote,)).fetchone()
 
     def set_partial(self, remote, size, mtime):
         self.db.execute("INSERT OR REPLACE INTO partial VALUES(?,?,?)", (remote, size, mtime))
-        self.db.commit()
+        self.flush()
 
     def close(self):
-        self.db.close()
+        try:
+            self.flush()
+        finally:
+            self.db.close()
 
 
 # --------------------------------------------------------------------------- engine
@@ -772,6 +920,7 @@ class Engine:
             if dev.sess.enable_wifi():
                 log.info("%s: Wi-Fi backups switched on (phone shows up when on the same Wi-Fi).", name)
         idx = Index(phone_dir / "_backup_index.db")
+        files = []
         try:
             files = dev.scan()
             todo = []
@@ -801,6 +950,7 @@ class Engine:
                 if self.stop.is_set() or self.paused.is_set():
                     return
                 fname = remote.rsplit("/", 1)[-1]
+                dev.hint([(x[0], x[1]) for x in todo[i - 1:i + 31]])
                 pr = self.progress
                 if i > 1:
                     pr["bytes_done"] += todo[i - 2][1]
@@ -854,6 +1004,13 @@ class Engine:
             log.info("%s: connection lost during scan.", name)
         finally:
             self.progress = None
+            if dev.kind == "android" and self.cfg.get("whatsapp_archive", True):
+                try:                                      # also after a disconnect or pause
+                    n = archive_whatsapp(idx, phone_dir, files)
+                    if n:
+                        log.info("%s: %d files added to the WhatsApp archive.", name, n)
+                except Exception as ex:
+                    log.warning("%s: WhatsApp archive not updated (%s).", name, ex)
             idx.close()
             dev.close()
 
@@ -864,7 +1021,8 @@ class Engine:
         p = idx.get_partial(remote)
         if part.exists() and (not p or p[0] != size or p[1] != mtime):
             part.unlink()                                 # file changed since last attempt
-        idx.set_partial(remote, size, mtime)
+        if size > RESUME_MIN and (not p or p[0] != size or p[1] != mtime):
+            idx.set_partial(remote, size, mtime)          # small files just restart: no disk sync needed
 
         offset = part.stat().st_size if part.exists() else 0
         if offset > size:
@@ -882,7 +1040,7 @@ class Engine:
         if offset < size:
             rd = dev.reader(remote, k, size)
             try:
-                with open(part, "ab") as f:
+                with open(part, "ab", buffering=8 * 1024 * 1024) as f:
                     while True:
                         if self.stop.is_set() or self.paused.is_set():
                             return "stopped"
@@ -892,7 +1050,7 @@ class Engine:
                         f.write(chunk)
                         self.bytes_written += len(chunk)
                         if self.progress:
-                            self.progress["file_done"] = f.tell()  # 'ab' mode: position = bytes on disk
+                            self.progress["file_done"] = f.tell()  # 'ab' mode: position = bytes written
             finally:
                 rd.close()
         else:

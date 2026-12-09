@@ -9,6 +9,7 @@
   "wireless_port": 5555,
   "poll_seconds": 5,
   "rescan_minutes": 10,
+  "whatsapp_archive": true,
   "exclude_paths": [
     "Android/data",
     "Android/obb"
